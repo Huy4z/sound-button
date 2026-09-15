@@ -3,6 +3,7 @@
 
 #include "AudioEngine.h"
 #include "SoundLibrary.h"
+#include "WaveformDialog.h"
 
 #include <QAction>
 #include <QContextMenuEvent>
@@ -292,6 +293,11 @@ void SoundButtonWidget::contextMenuEvent(QContextMenuEvent *e) {
     QAction *removeAct =
         menu.addAction(tr("移除当前音效"), this, &SoundButtonWidget::removeCurrent);
     removeAct->setEnabled(m_lib->currentIndex() >= 0);   // 选「无」时没有当前音效可移除
+
+    // 波形编辑：要等解码完才有 PCM 可画，所以没就绪时直接禁用（列表里也标了「加载中…」）
+    const SoundEntry *cur = m_lib->entry(m_lib->currentIndex());
+    QAction *waveAct = menu.addAction(tr("编辑波形…"), this, &SoundButtonWidget::showWaveformEditor);
+    waveAct->setEnabled(cur && cur->ready);
     menu.addSeparator();
 
     QMenu *volMenu = menu.addMenu(tr("音量"));
@@ -335,8 +341,9 @@ void SoundButtonWidget::playCurrent() {
         m_pendingPlay = true;
         return;
     }
-    // 到这里 PCM 已在内存：只剩下"换数据 + 起播"
-    m_audio->play(en->pcm, en->format, pressUs);
+    // 到这里 PCM 已在内存：只剩下"换数据 + 起播"。
+    // playPcm() 给的是播放用数据——设过播放区间就是那段子区间副本，否则就是原样整段
+    m_audio->play(en->playPcm(), en->format, pressUs);
 }
 
 // 把所有已解码格式的播放流预热好（首次调用会付设备枚举的固定成本）
@@ -369,6 +376,11 @@ void SoundButtonWidget::updateToolTip() {
     else if (!en)         tip = tr("当前未选择音效（点击不播放）");
     else if (en->failed)  tip = tr("解码失败：%1").arg(en->name);
     else if (!en->ready)  tip = tr("加载中…");
+    else if (en->isTrimmed())
+        tip = tr("当前音效：%1（已裁剪 %2–%3）")
+                  .arg(en->name)
+                  .arg(QString::number(en->trimStartMs / 1000.0, 'f', 2),
+                       QString::number(en->trimEndMs / 1000.0, 'f', 2));
     else                  tip = tr("当前音效：%1").arg(en->name);
     tip += tr("\n点击播放 · 拖动移动 · 图钉置顶 · 右键菜单");
     setToolTip(tip);
@@ -410,6 +422,16 @@ void SoundButtonWidget::addSounds() {
 void SoundButtonWidget::removeCurrent() {
     m_lib->removeCurrent();
     m_lib->saveConfig();
+}
+
+// 波形编辑窗口：单例。用 this 当 parent（子窗口）：它不会被当成"最后一个窗口"，
+// 关掉它不会把整个程序带退出；同时它跟着主窗口的显示/隐藏一起走
+void SoundButtonWidget::showWaveformEditor() {
+    if (!m_waveDialog) m_waveDialog = new WaveformDialog(m_lib, m_audio, this);
+    m_waveDialog->syncToCurrent();
+    m_waveDialog->show();
+    m_waveDialog->raise();
+    m_waveDialog->activateWindow();
 }
 
 void SoundButtonWidget::toggleAlwaysOnTop() {

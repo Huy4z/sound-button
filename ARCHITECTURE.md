@@ -8,17 +8,21 @@
 ![项目架构图](docs/architecture.png)
 
 ```
-用户操作：左键按下（按下即播）· 右键菜单 · 托盘图标 · 右上角图钉切换置顶
+用户操作：左键按下（按下即播）· 右键菜单 · 托盘图标 · 右上角图钉切换置顶 ·「编辑波形…」开波形窗口
 └─ SoundButtonWidget —— UI 层（主线程，唯一持有界面与业务的地方）
    ├─ 界面 = QQ emoji 按钮（10 帧按下动画）+ 右上角图钉，窗口里一个文字都没有
    ├─ 状态用浓淡表达：解码中 55% 透明、失败 40% + 右下角红点；音效名走 tooltip / 切换气泡
    ├─ 素材：assets/button_0..9.png（离线烘焙的按钮帧）+ pin / pin_fill.png，编进 exe
    ├─ mousePress 按下即播 · mouseMove 超 8px 判拖动并停声 · contextMenu 菜单
    ├─ QSystemTrayIcon 托盘 · 启动 300ms 后 prepareFormats() 预热
+   ├─ WaveformDialog / WaveformView —— 波形窗口（普通窗口，跟随当前音效）
+   │     按像素列算包络自绘整段波形，拖手柄选播放区间（试听复用同一条热流）
+   │     只改"播哪一段"：解码 PCM 与磁盘文件都不碰
    ├─▶ SoundLibrary —— 数据层
-   │     SoundEntry[]：path / name / format / pcm(shared_ptr) / ready / failed
-   │     QAudioDecoder 后台整体解码 → 内存 PCM（原样保留，不做裁剪/改写）
-   │     config.json（QSaveFile 原子写）：列表 / 当前项 / 音量 / 窗口位置 / 置顶
+   │     SoundEntry[]：path / name / format / pcm(shared_ptr) / ready / failed / 播放区间
+   │     QAudioDecoder 后台整体解码 → 内存 PCM（原样保留）
+   │     播放区间（trimStartMs/trimEndMs + trimmed 副本）：只影响播放，选区确定时切一次
+   │     config.json（QSaveFile 原子写）：列表 / 当前项 / 音量 / 窗口位置 / 置顶 / trims
    │            └── entryReady 信号 ──▶ 回到 UI：重绘 + 对新格式顺手预热
    └─▶ AudioEngine —— 播放层
          Stream[] 热流池：按采样格式各一条（LRU 最多 8 条），始终保持在"已初始化"
@@ -41,13 +45,14 @@ flowchart TD
         M["鼠标事件：按下即播 / 8px 拖动判定"]
         C["右键菜单 + 托盘图标"]
         T["预热定时器（启动 300ms）"]
+        WF["WaveformDialog / WaveformView<br/>波形窗口：拖手柄选播放区间"]
     end
 
     subgraph DATA["SoundLibrary（数据层）"]
         E["SoundEntry 列表<br/>pcm = shared_ptr"]
         D["QAudioDecoder 后台解码"]
-        S["音频数据原样保留<br/>（不裁剪 / 不改写）"]
-        J["config.json（QSaveFile 原子写）"]
+        S["解码 PCM 原样保留<br/>播放区间只生成派生副本"]
+        J["config.json（QSaveFile 原子写 / trims）"]
     end
 
     subgraph AUDIO["AudioEngine（播放层）"]
@@ -56,9 +61,9 @@ flowchart TD
         PLAY["play：start 或 suspend 到 resume"]
     end
 
-    UI -->|"addFiles / setCurrent / 音量"| DATA
+    UI -->|"addFiles / setCurrent / 音量 / setTrim"| DATA
     DATA -.->|"entryReady / entriesChanged"| UI
-    UI -->|"play(pcm, format)"| AUDIO
+    UI -->|"play(playPcm(), format)"| AUDIO
     DATA -->|"共享 PCM（零拷贝）"| AUDIO
     AUDIO --> DEV["Qt Multimedia → WASAPI"]
     DEV --> OUT["蓝牙 / 板载 / HDMI 输出设备"]
@@ -72,7 +77,9 @@ flowchart TD
 | --- | --- | --- | --- |
 | `src/main.cpp` | 入口 | 起 `QApplication`、显示窗口、进事件循环 | 十几行；所有逻辑都在窗口里 |
 | `src/SoundButtonWidget.*` | UI | 无边框置顶小窗、自绘、鼠标/右键、托盘、预热调度 | 只调用数据层与播放层，不碰音频 API |
-| `src/SoundLibrary.*` | 数据 | 音效列表、后台预解码（原样 PCM）、`config.json` 持久化 | `QAudioDecoder` → 内存 PCM（`shared_ptr`） |
+| `src/WaveformView.*` | UI | 波形控件：按像素列算包络自绘、选区手柄的拖动与键盘微调 | 只认识 PCM + 采样格式；不引解码/播放 |
+| `src/WaveformDialog.*` | UI | 波形窗口：标题栏/按钮/数值行，把选区写进数据层、试听走播放层 | 普通窗口（不是那扇"没有文字"的悬浮窗） |
+| `src/SoundLibrary.*` | 数据 | 音效列表、后台预解码（原样 PCM）、播放区间（裁剪）、`config.json` 持久化 | `QAudioDecoder` → 内存 PCM（`shared_ptr`）；裁剪只生成播放副本 |
 | `src/AudioEngine.*` | 播放 | 按采样格式维护热流池、推流、停声、音量 | `QAudioSink` + `QBuffer`，零拷贝 |
 | `src/LatencyLog.h` | 诊断 | 「按下 → 推流」耗时打点 | 直接 `fprintf(stderr)`，环境变量开关 |
 | `assets/` | 素材 | 按钮 10 帧动画 + 图钉图标 | 编进 exe（`qt_add_resources`），运行时零外部依赖 |
@@ -115,7 +122,7 @@ sequenceDiagram
     U->>W: WM_LBUTTONDOWN（按下即播，不等松开）
     W->>W: 记下 m_pressUs（仅诊断）
     W->>W: 播放按下动画（10 帧 / 150ms，只有按下触发；按住/松开都不播，松开瞬时复位）
-    W->>A: play(pcm, format)
+    W->>A: play(playPcm(), format)（裁剪过就是子区间副本，未裁剪就是原 pcm）
     A->>A: streamFor(format)：命中热流（线性查找）
     A->>A: QBuffer 换源（指针替换，不拷贝）
     alt 正在播放
@@ -144,6 +151,8 @@ sequenceDiagram
   按采样格式区分（`44100Hz/2ch` 与 `48000Hz/2ch` 是两条流），最多 8 条，超出淘汰最久未用的。
 - **PCM 所有权**：`SoundEntry::pcm` 与 `Stream::pcm` 共享同一个 `shared_ptr<QByteArray>`；
   `QBuffer` 只引用这块内存，所以「播放中删掉音效条目」也不会悬空，且点击路径零拷贝。
+  设过播放区间时，`SoundEntry::trimmed`（子区间副本）顶替 `pcm` 进入播放端，
+  同样与条目、`Stream` 共享持有——播放中改选区只是换个 `shared_ptr`，旧数据不会悬空。
   同一 `Stream` 的 `silence`（预热静音）必须与 `QBuffer` 同生命周期。
 - **设备变化**：`QMediaDevices::audioOutputsChanged` → `invalidateSinks()` 丢弃全部热流
   → `prepareFormats()` 在新设备上重建（旧设备上的流已无意义）。
@@ -161,3 +170,5 @@ sequenceDiagram
 7. **界面不放文字**：窗口里只有按钮和图钉，音效名/状态一律走 tooltip、切换气泡与浓淡；图钉命中区只负责置顶，不播音效、不触发按下动画。
 8. **按钮动画是离线烘焙的位图**：运行时不做 Lottie 渲染（改素材见 `AGENTS.md` 的「界面素材」一节）。
 9. **按下动画只在按下那一刻播一次**：`animatePress()` 只由 `mousePressEvent` 调用；按住不续播，松开/拖动一律 `resetPress()` 瞬时复位，不做倒放回弹（`stop()` 会把值冻结在最后一帧，复位必须再 `setCurrentTime(0)`）。
+10. **播放区间不碰原始数据**：解码出的 PCM 与磁盘文件永远原样保留，裁剪只影响"播哪一段"——
+    子区间副本在**选区确定时**切一次（不在点击路径上），点击路径依旧只是"换指针 + 起播"。

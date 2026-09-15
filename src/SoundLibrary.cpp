@@ -16,6 +16,33 @@
 
 #include "LatencyLog.h"
 
+namespace {
+// 毫秒 → 帧号：向下取整并钳到文件范围。起点与终点都用同一个函数，
+// 这样"拖满整段"正好落到最后一帧（不会因为取整漏掉尾巴）
+qint64 frameAtMs(const QAudioFormat &format, qint64 frames, int ms) {
+    return qBound<qint64>(0, qint64(ms) * format.sampleRate() / 1000, frames);
+}
+
+// 帧号 → 毫秒：写回 trimStartMs / trimEndMs，保证界面上显示的时间就是实际播的时间。
+// 必须四舍五入、不能截断：抖动截断会让"毫秒 → 帧 → 毫秒"的往返每次掉 1ms，
+// 界面又拿归一后的值当新起点，按住方向键微调就会一路漂移（实测 30 次漂掉 4ms）
+int msAtFrame(const QAudioFormat &format, qint64 frame) {
+    return int(qRound(1000.0 * frame / format.sampleRate()));
+}
+}  // namespace
+
+// 整段时长：播放区间、波形刻度、配置钳制都以它为准
+int SoundEntry::durationMsOf(const std::shared_ptr<QByteArray> &pcm, const QAudioFormat &format) {
+    const int bpf = format.bytesPerFrame();
+    if (!pcm || !format.isValid() || bpf <= 0 || format.sampleRate() <= 0) return 0;
+    return int(1000.0 * pcm->size() / (qint64(bpf) * format.sampleRate()));
+}
+
+// 点击路径上取的就是这个：未裁剪时与 pcm 是同一个 shared_ptr（不拷贝、不判断字节）
+const std::shared_ptr<QByteArray> &SoundEntry::playPcm() const {
+    return trimmed ? trimmed : pcm;
+}
+
 const QStringList &SoundLibrary::supportedExtensions() {
     // 静态常量表：文件对话框的过滤器、sounds/ 目录自动导入、添加时的去重都用同一份
     static const QStringList kExts{
@@ -84,6 +111,87 @@ void SoundLibrary::setVolume(qreal v) { m_volume = qBound<qreal>(0.0, v, 1.0); }
 void SoundLibrary::setWindowPos(const QPoint &p) { m_windowPos = p; }
 void SoundLibrary::setAlwaysOnTop(bool on) { m_alwaysOnTop = on; }
 
+// 设置播放区间（波形窗口拖完手柄 / 按键微调后调这里）。
+// 只影响播放：真正"改"的是一份子区间副本，解码出的 pcm 与磁盘文件都不动，
+// 所以用户随时能恢复整段、也能继续看完整波形。
+bool SoundLibrary::setTrim(int index, int startMs, int endMs) {
+    if (index < 0 || index >= count()) return false;
+    SoundEntry *en = m_entries[index].get();
+    const int total = en->durationMs();
+    if (!en->ready || total <= 0) return false;   // 还没解码完：波形窗口此时不允许编辑
+
+    // 两端谁大谁小都接受（拖动时可能越过对方），再钳进文件范围
+    int start = qBound(0, qMin(startMs, endMs), total);
+    int end = qBound(0, qMax(startMs, endMs), total);
+    // 最短区间：先保住起点把终点往后推；已经贴着文件末尾就反过来压起点
+    const int minMs = qMin(kMinTrimMs, total);
+    if (end - start < minMs) {
+        if (start + minMs <= total) {
+            end = start + minMs;
+        } else {
+            end = total;
+            start = qMax(0, end - minMs);
+        }
+    }
+    // 拖满整段就等于没裁剪，别在配置里留一条等于全长的记录
+    if (start <= 0 && end >= total) {
+        if (!en->isTrimmed()) return false;
+        clearTrim(index);
+        return true;
+    }
+    // 值没变就别写盘：按住方向键连发时会反复调进来
+    if (en->isTrimmed() && start == en->trimStartMs && end == en->trimEndMs) return false;
+
+    en->trimStartMs = start;
+    en->trimEndMs = end;
+    rebuildTrim(en);   // 顺带把毫秒对齐到实际帧位置，并归一化退化区间
+    // 归一结果与入参不同才打一行（钳到边界、量化到帧才会出现）：
+    // 排查"手柄拖到的位置和配置里的数值对不上"时，这行就是答案
+    if (sbLatencyLog() && (en->trimStartMs != startMs || en->trimEndMs != endMs))
+        sbLatLog(QStringLiteral("播放区间归一：%1-%2 → %3-%4（整段 %5ms）")
+                     .arg(startMs).arg(endMs).arg(en->trimStartMs).arg(en->trimEndMs).arg(total));
+    saveConfig();      // 与切歌同款：用户显式意图，立即落盘，强杀也不丢
+    emit trimChanged(index);
+    return true;
+}
+
+void SoundLibrary::clearTrim(int index) {
+    if (index < 0 || index >= count()) return;
+    SoundEntry *en = m_entries[index].get();
+    if (!en->isTrimmed() && !en->trimmed) return;   // 本来就没裁剪，别白写一次配置
+    en->trimStartMs = 0;
+    en->trimEndMs = -1;
+    en->trimmed.reset();
+    saveConfig();
+    emit trimChanged(index);
+}
+
+// 生成/刷新播放副本。播放用的是子区间副本而不是原数组：QBuffer 只能从整块数据的开头读，
+// 换源时又不能拷字节（会在点击路径上）。副本在这里生成一次，点击时只是换个 shared_ptr。
+void SoundLibrary::rebuildTrim(SoundEntry *entry) {
+    entry->trimmed.reset();
+    if (!entry->ready || !entry->isTrimmed() || !entry->pcm) return;
+    const QAudioFormat &format = entry->format;
+    const int bpf = format.bytesPerFrame();
+    if (bpf <= 0 || format.sampleRate() <= 0) return;
+    const qint64 frames = entry->pcm->size() / bpf;
+    if (frames <= 0) return;
+
+    const qint64 start = frameAtMs(format, frames, entry->trimStartMs);
+    const qint64 end = frameAtMs(format, frames, entry->trimEndMs);
+    // 退化的区间（换了文件、配置里的毫秒超出时长）一律当作没裁剪：
+    // 不能让界面显示"已裁剪"而实际播的还是整段
+    if (end - start < 1 || (start <= 0 && end >= frames)) {
+        entry->trimStartMs = 0;
+        entry->trimEndMs = -1;
+        return;
+    }
+    entry->trimStartMs = msAtFrame(format, start);
+    entry->trimEndMs = msAtFrame(format, end);
+    entry->trimmed = std::make_shared<QByteArray>(entry->pcm->constData() + start * bpf,
+                                                 (end - start) * bpf);
+}
+
 void SoundLibrary::startDecode(SoundEntry *entry) {
     // 解码流程：QAudioDecoder 在内部线程边解边发 bufferReady，
     // 这里把数据攒进一个 shared_ptr<QByteArray>，解完再一次性交给播放端。
@@ -104,6 +212,8 @@ void SoundLibrary::startDecode(SoundEntry *entry) {
         if (!entry->ready) pcm->clear();
         entry->pcm = pcm;
         entry->failed = !entry->ready;
+        // 配置里的播放区间要等 pcm 到位才能切片（addFiles 是异步解码，配置先到达）
+        if (entry->ready) rebuildTrim(entry);
         if (entry->ready) {
             sbLatLog(QStringLiteral("解码完成 %1：%2Hz/%3ch 时长 %4ms")
                          .arg(entry->name)
@@ -174,6 +284,16 @@ void SoundLibrary::loadConfig() {
         }
         addFiles(paths);
 
+        // 播放区间（波形窗口选的裁剪）：这里只记下毫秒，真正切片要等解码完成（见 finish）
+        // 老配置没有这个键 = 全部整段；键是绝对路径，和 sounds 数组同一套写法
+        const QJsonObject trims = o.value(QStringLiteral("trims")).toObject();
+        for (const auto &e : m_entries) {
+            const QJsonArray range = trims.value(e->path).toArray();
+            if (range.size() != 2) continue;
+            e->trimStartMs = range.at(0).toInt(0);
+            e->trimEndMs = range.at(1).toInt(-1);
+        }
+
         // 恢复上次的选择：
         //  - lastPlayed 是路径：按路径找——列表增删、文件缺失都会让存下来的下标错位，路径不会
         //  - lastPlayed 是空串：上次选的是「无」，保持点击不发声
@@ -237,6 +357,14 @@ void SoundLibrary::saveConfig() {
     o[QStringLiteral("volume")] = m_volume;
     o[QStringLiteral("pos")] = QJsonArray{m_windowPos.x(), m_windowPos.y()};
     o[QStringLiteral("alwaysOnTop")] = m_alwaysOnTop;
+
+    // 播放区间：只写有裁剪的条目（路径 → [起点ms, 终点ms]），恢复整段就删掉这条记录。
+    // 单独一个对象而不是塞进 sounds 数组，老配置（sounds 是纯路径数组）才不用改结构
+    QJsonObject trims;
+    for (const auto &e : m_entries)
+        if (e->isTrimmed())
+            trims[e->path] = QJsonArray{e->trimStartMs, e->trimEndMs};
+    if (!trims.isEmpty()) o[QStringLiteral("trims")] = trims;
 
     QSaveFile f(configPath());
     if (!f.open(QIODevice::WriteOnly)) return;

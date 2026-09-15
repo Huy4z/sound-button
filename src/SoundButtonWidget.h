@@ -6,6 +6,7 @@
 
 class AudioEngine;
 class SoundLibrary;
+class WaveformDialog;
 class QVariantAnimation;
 
 /// 桌面悬浮音效按钮（UI 层）：整个界面只有一个 QQ emoji 按钮 + 右上角图钉。
@@ -37,6 +38,8 @@ private:
     void addSounds();
     /// 移除当前音效并落盘
     void removeCurrent();
+    /// 打开波形编辑窗口（单例，第二次点只是把它提到前面）；窗口跟随当前音效
+    void showWaveformEditor();
     /// 切换置顶（改 flag 会隐藏窗口，需重新 show）；与右键菜单共用同一状态
     void toggleAlwaysOnTop();
     /// 托盘图标 + 菜单（左键单击 = 显示/隐藏按钮）
@@ -56,6 +59,7 @@ private:
     SoundLibrary *m_lib = nullptr;    ///< 数据层：列表、后台解码、config.json
     AudioEngine *m_audio = nullptr;   ///< 播放层：热流池、推流、音量
     QVariantAnimation *m_pressAnim = nullptr;  ///< 按下动画（值 = 帧号）
+    WaveformDialog *m_waveDialog = nullptr;    ///< 波形编辑窗口（按需创建，之后一直复用）
 
     QVector<QPixmap> m_frames;   ///< 按下动画的 10 帧（0=松开姿态 9=完全按下）
     QPixmap m_pinOn;             ///< 图钉：实心（已置顶）

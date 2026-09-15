@@ -14,6 +14,8 @@ qt_add_executable(soundbutton WIN32
     src/LatencyLog.h
     src/SoundLibrary.h src/SoundLibrary.cpp
     src/AudioEngine.h src/AudioEngine.cpp
+    src/WaveformView.h src/WaveformView.cpp
+    src/WaveformDialog.h src/WaveformDialog.cpp
     src/SoundButtonWidget.h src/SoundButtonWidget.cpp
 )
 
