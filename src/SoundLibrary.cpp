@@ -11,8 +11,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QStandardPaths>
 #include <QUrl>
 #include <algorithm>
+#include <cstdio>
 
 #include "LatencyLog.h"
 
@@ -263,7 +265,35 @@ void SoundLibrary::startDecode(SoundEntry *entry) {
 }
 
 QString SoundLibrary::configPath() const {
-    return QCoreApplication::applicationDirPath() + QStringLiteral("/config.json");
+    const QString portable =
+        QCoreApplication::applicationDirPath() + QStringLiteral("/config.json");
+#ifdef Q_OS_LINUX
+    // 开发版和免安装目录继续把配置放在 exe 旁；DEB 安装到 /usr/bin 后普通用户不可写，
+    // 此时改用 ~/.config/sound-button/，否则首次导入后连配置都无法保存。
+    // 已存在的配置也必须可写：管理员运行或系统残留可能留下普通用户只读的文件，
+    // 不能仅因文件存在就让 DEB 反复保存失败。
+    // QSaveFile 需要在同目录创建临时文件再原子替换，所以文件和所在目录都要可写。
+    const QFileInfo portableInfo(portable);
+    const bool appDirWritable =
+        QFileInfo(QCoreApplication::applicationDirPath()).isWritable();
+    const bool portableUsable = appDirWritable &&
+        (!portableInfo.exists() || (portableInfo.isFile() && portableInfo.isWritable()));
+    if (portableUsable) return portable;
+    const QString base = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    if (base.isEmpty()) {
+        fprintf(stderr, "[配置] 无法确定用户配置目录\n");
+        fflush(stderr);
+        return portable;
+    }
+    if (!QDir().mkpath(base)) {
+        fprintf(stderr, "[配置] 无法创建目录 %s\n", base.toUtf8().constData());
+        fflush(stderr);
+        return portable;
+    }
+    return base + QStringLiteral("/config.json");
+#else
+    return portable;
+#endif
 }
 
 void SoundLibrary::loadConfig() {
@@ -328,6 +358,11 @@ void SoundLibrary::loadConfig() {
     // 首次运行（没有 config.json）：自动导入 exe 旁 sounds/ 目录里的音频，
     // 这样"解压到哪都能直接用"——把音效丢进 sounds/ 启动即可
     QDir soundsDir(QCoreApplication::applicationDirPath() + QStringLiteral("/sounds"));
+#ifdef SOUNDBUTTON_SYSTEM_SOUNDS_DIR
+    // 开发/便携包优先读 exe 旁音效；系统安装版没有该目录时使用 /usr/share 下的只读副本。
+    if (!soundsDir.exists())
+        soundsDir.setPath(QString::fromUtf8(SOUNDBUTTON_SYSTEM_SOUNDS_DIR));
+#endif
     if (!soundsDir.exists()) return;
     QStringList nameFilters;
     for (const QString &ext : supportedExtensions())
@@ -367,7 +402,22 @@ void SoundLibrary::saveConfig() {
     if (!trims.isEmpty()) o[QStringLiteral("trims")] = trims;
 
     QSaveFile f(configPath());
-    if (!f.open(QIODevice::WriteOnly)) return;
-    f.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
-    f.commit();
+    if (!f.open(QIODevice::WriteOnly)) {
+        fprintf(stderr, "[配置] 无法写入 %s：%s\n",
+                f.fileName().toUtf8().constData(), f.errorString().toUtf8().constData());
+        fflush(stderr);
+        return;
+    }
+    const QByteArray json = QJsonDocument(o).toJson(QJsonDocument::Indented);
+    if (f.write(json) != json.size()) {
+        fprintf(stderr, "[配置] 写入 %s 失败：%s\n",
+                f.fileName().toUtf8().constData(), f.errorString().toUtf8().constData());
+        fflush(stderr);
+        return;
+    }
+    if (!f.commit()) {
+        fprintf(stderr, "[配置] 提交 %s 失败：%s\n",
+                f.fileName().toUtf8().constData(), f.errorString().toUtf8().constData());
+        fflush(stderr);
+    }
 }

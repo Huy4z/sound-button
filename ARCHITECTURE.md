@@ -1,7 +1,8 @@
 # 架构说明（sound-button）
 
-> 面向要改代码的人：这里讲清楚分层、依赖方向，以及"点击到出声 <1ms"是怎么拆出来的。
+> 面向要改代码的人：这里讲清楚分层、依赖方向，以及点击路径为什么只做"换数据 + 起播"。
 > 上手用法看 [README.md](README.md)，改代码前必读 [AGENTS.md](AGENTS.md)。
+> 当前目标平台是 WSL2 Ubuntu 24.04（Qt 6.4），显示与声音经 WSLg；原 Windows 实测数字只用于说明设计动机。
 
 ## 一、整体结构
 
@@ -12,7 +13,7 @@
 └─ SoundButtonWidget —— UI 层（主线程，唯一持有界面与业务的地方）
    ├─ 界面 = QQ emoji 按钮（10 帧按下动画）+ 右上角图钉，窗口里一个文字都没有
    ├─ 状态用浓淡表达：解码中 55% 透明、失败 40% + 右下角红点；音效名走 tooltip / 切换气泡
-   ├─ 素材：assets/button_0..9.png（离线烘焙的按钮帧）+ pin / pin_fill.png，编进 exe
+   ├─ 素材：assets/button_0..9.png（离线烘焙的按钮帧）+ pin / pin_fill.png，编进 可执行文件
    ├─ mousePress 按下即播 · mouseMove 超 8px 判拖动并停声 · contextMenu 菜单
    ├─ QSystemTrayIcon 托盘 · 启动 300ms 后 prepareFormats() 预热
    ├─ WaveformDialog / WaveformView —— 波形窗口（普通窗口，跟随当前音效）
@@ -28,7 +29,7 @@
          Stream[] 热流池：按采样格式各一条（LRU 最多 8 条），始终保持在"已初始化"
          一条流 = QAudioSink + QBuffer（只引用 PCM，不复制）+ silence 预热数据
          prepare()/warmUp() 预热 · play() 起播 · stop() 只 suspend
-                └──▶ Qt Multimedia → WASAPI → 蓝牙 / 板载 / HDMI 输出设备
+                └──▶ Qt Multimedia → PulseAudio / WSLg → Windows 默认输出设备
 ```
 
 `SoundLibrary` 与 `AudioEngine` 互不认识：PCM 以 `shared_ptr<QByteArray>` 的形式，
@@ -65,8 +66,8 @@ flowchart TD
     DATA -.->|"entryReady / entriesChanged"| UI
     UI -->|"play(playPcm(), format)"| AUDIO
     DATA -->|"共享 PCM（零拷贝）"| AUDIO
-    AUDIO --> DEV["Qt Multimedia → WASAPI"]
-    DEV --> OUT["蓝牙 / 板载 / HDMI 输出设备"]
+    AUDIO --> DEV["Qt Multimedia → PulseAudio / WSLg"]
+    DEV --> OUT["Windows 默认输出设备"]
     LOG["LatencyLog.h 诊断打点"] -.-> UI
     LOG -.-> AUDIO
 ```
@@ -82,7 +83,7 @@ flowchart TD
 | `src/SoundLibrary.*` | 数据 | 音效列表、后台预解码（原样 PCM）、播放区间（裁剪）、`config.json` 持久化 | `QAudioDecoder` → 内存 PCM（`shared_ptr`）；裁剪只生成播放副本 |
 | `src/AudioEngine.*` | 播放 | 按采样格式维护热流池、推流、停声、音量 | `QAudioSink` + `QBuffer`，零拷贝 |
 | `src/LatencyLog.h` | 诊断 | 「按下 → 推流」耗时打点 | 直接 `fprintf(stderr)`，环境变量开关 |
-| `assets/` | 素材 | 按钮 10 帧动画 + 图钉图标 | 编进 exe（`qt_add_resources`），运行时零外部依赖 |
+| `assets/` | 素材 | 按钮 10 帧动画 + 图钉图标 | 编进 可执行文件（`qt_add_resources`），运行时零外部依赖 |
 | `tools/bake-button-frames.ps1` | 素材 | 把 QQ emoji 的 Lottie 动画烘焙成 `assets/button_*.png` | Chrome/Edge 无头 + lottie-web，离线跑一次 |
 | `tools/gen-preview.ps1` | 文档 | 生成 `preview.png` | 与程序同一套绘制规则 |
 | `tools/gen-architecture-diagram.ps1` | 文档 | 生成本文开头那张架构图（`docs/architecture.png`） | 只用 System.Drawing，无第三方依赖 |
@@ -99,7 +100,7 @@ sequenceDiagram
     participant L as SoundLibrary
     participant A as AudioEngine
     W->>L: loadConfig()
-    L->>L: 读 config.json（恢复上次的音效；或首次导入 exe 旁 sounds/）
+    L->>L: 读 config.json（恢复音效；或首次导入 exe 旁 / 系统共享 sounds/）
     L->>L: 每个音效启动一次 QAudioDecoder（异步）
     W->>W: 显示窗口（界面立刻可画）
     Note over W: 300ms 后
@@ -109,7 +110,7 @@ sequenceDiagram
     W->>A: prepare(新格式)（若预热已完成）
 ```
 
-代价分布：设备枚举 1~3 秒、建流与流初始化 13~125ms/条、解码 0.1~1.3 秒/条——
+Windows 历史实测的代价分布：设备枚举 1~3 秒、建流与流初始化 13~125ms/条、解码 0.1~1.3 秒/条——
 全部发生在启动阶段，且不阻塞首次点击（点击时若还没解码完，`entryReady` 会自动补播）。
 
 ### 2）点击：只剩「换数据 + 起播」
@@ -119,7 +120,7 @@ sequenceDiagram
     participant U as 用户
     participant W as SoundButtonWidget
     participant A as AudioEngine
-    U->>W: WM_LBUTTONDOWN（按下即播，不等松开）
+    U->>W: 鼠标左键按下（按下即播，不等松开）
     W->>W: 记下 m_pressUs（仅诊断）
     W->>W: 播放按下动画（10 帧 / 150ms，只有按下触发；按住/松开都不播，松开瞬时复位）
     W->>A: play(playPcm(), format)（裁剪过就是子区间副本，未裁剪就是原 pcm）
@@ -133,7 +134,7 @@ sequenceDiagram
     A-->>U: 出声
 ```
 
-## 四、延迟预算（本机实测，Qt 6.10 / WASAPI）
+## 四、延迟预算（Windows 历史实测，Qt 6.10 / WASAPI；WSL 需重新测量）
 
 | 环节 | 实测 | 能否优化 |
 | --- | --- | --- |
@@ -143,7 +144,7 @@ sequenceDiagram
 | 音效文件自带开头静音 | 原样播出（不改动音频数据） | 不消除，属预期行为 |
 | 音频后端 + 设备缓冲 | 十几~上百 ms | 否，蓝牙/HDMI 自身缓冲 |
 
-想复测：`set SOUNDBUTTON_LATENCY_LOG=1 && build\soundbutton.exe 2> lat.log`，每次点击打印一行。
+WSL 下复测：`SOUNDBUTTON_LATENCY_LOG=1 ./build/soundbutton 2> lat.log`，每次点击打印一行；该日志只覆盖应用内耗时，不包含 WSLg 到扬声器的全部延迟。当前 Ubuntu 24.04 / Qt 6.4.2 单次冒烟测试记录为首次点击 2.544ms、播放中重播 0.947~1.348ms，旧音残留与端到端听感仍需人工验证。
 
 ## 五、状态与生命周期
 
@@ -156,13 +157,13 @@ sequenceDiagram
   同一 `Stream` 的 `silence`（预热静音）必须与 `QBuffer` 同生命周期。
 - **设备变化**：`QMediaDevices::audioOutputsChanged` → `invalidateSinks()` 丢弃全部热流
   → `prepareFormats()` 在新设备上重建（旧设备上的流已无意义）。
-- **窗口层状态**（音量/位置/置顶/列表/上次播放的音效）统一存在 exe 旁的 `config.json`，由 `SoundLibrary` 读写；
+- **窗口层状态**（音量/位置/置顶/列表/上次播放的音效）统一由 `SoundLibrary` 写入 `config.json`：开发版和 Windows 便携版位于可执行文件旁；Ubuntu DEB 安装版在程序目录不可写时使用 `~/.config/sound-button/config.json`。
   启动时按 `lastPlayed`（存路径，列表增删也不会错位）恢复当前音效；空串表示上次选的是菜单顶部的「无」，保持不播放。
 
 ## 六、必须守住的不变量
 
 1. **点击路径上只能有「换数据 + 起播」**：不解码、不枚举设备、不建流、不拷贝、不打日志 I/O。
-2. **重播不要用 `stop() + start()`**（会重建 WASAPI 流，13~125ms），要用 `suspend() → resume()`。
+2. **重播不要用 `stop() + start()`**（Windows/WASAPI 历史实测会重建流，13~125ms），当前路径用 `suspend() → resume()`；WSL 后端是否有旧音残留必须另测，不能照搬该数字。
 3. **停声（拖动取消误播）用 `suspend()`**，保住热流的初始化状态。
 4. **流要停在 Idle 而不是 Stopped**：空闲态起播才只要 0.1ms。
 5. **`QAudioSink` 只在主线程使用**；解码在 Qt 内部线程，主线程只收信号。

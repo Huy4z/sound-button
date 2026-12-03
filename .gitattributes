@@ -1,0 +1,9 @@
+# Windows runner 也会执行 MSYS2 Bash；脚本必须保持 LF，避免 CRLF 进入命令名。
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.desktop text eol=lf
+
+# 发行素材与音效不做换行转换。
+*.png binary
+*.mp3 binary

@@ -1,106 +1,112 @@
 # AGENTS.md — sound-button
 
-Windows 桌面悬浮音效按钮：点击即播音效。C++17 / Qt 6（MSYS2 UCRT64, 6.10.x）/ CMake + Ninja。git 仓库（`build/`、`dist/`、`.zcode/` 已在 .gitignore）。UI 与文档使用中文。
+WSL2/Linux 桌面悬浮音效按钮：点击即播音效。C++17 / Qt 6（Ubuntu 24.04 当前为 6.4.2）/ CMake + Ninja。显示与声音经 WSLg，音频后端为 Qt Multimedia → PulseAudio。git 仓库（`build/`、`dist/`、`.zcode/` 已在 .gitignore）。UI 与文档使用中文。
 
 ## 目录
 
-- `src/` — 全部源码（12 个文件，见下）；`build/` — 开发构建产物（含 `sounds/` 测试音效）；`dist/` — windeployqt 独立打包版（可整体拷走运行）；`sounds/` — 仓库根的音效目录（仅存放用，程序读取的是 **exe 同目录**的 `sounds/`）
-- `assets/` — 界面素材（按钮 10 帧动画 + 图钉），经 `qt_add_resources` 编进 exe，运行时不需要外部文件；`tools/` — 素材与文档的生成脚本（烘焙动画、预览图、架构图）
-- `ARCHITECTURE.md` — 架构说明（分层图、启动/点击两条时序、延迟预算、不变量）；配图 `docs/architecture.png` 由 `tools/gen-architecture-diagram.ps1` 生成
-- 模块与依赖方向：`SoundButtonWidget`（UI）→ `SoundLibrary`（列表/预解码/播放区间/config.json）与 `AudioEngine`（QAudioSink 播放）。后两者互不相识，PCM 由 UI 层以 `shared_ptr` 从数据层交到播放层（零拷贝）。UI 不直接碰音频 API。波形窗口（`WaveformDialog` + `WaveformView`）挂在 UI 层：只从数据层读 PCM 画包络、调 `setTrim` 写播放区间，试听走 `AudioEngine::play()`，自己不算音频。
+- `src/` — 全部源码（12 个文件）；`build/` — Linux 开发构建产物；`sounds/` — 仓库根音效目录，构建后由 CMake 复制到可执行文件旁，DEB 则安装到 `/usr/share/sound-button/sounds/`。
+- `assets/` — 按钮 10 帧动画与图钉，经 `qt_add_resources` 编进可执行文件，运行时不需要外部素材；`tools/` — Windows PowerShell 素材/文档脚本与 MSYS2 打包脚本；`packaging/` — Linux 桌面入口。
+- `ARCHITECTURE.md` — 分层、启动/点击时序、历史延迟数据与不变量；配图 `docs/architecture.png` 由 `tools/gen-architecture-diagram.ps1` 生成。
+- 依赖方向：`SoundButtonWidget`（UI）→ `SoundLibrary`（列表/预解码/播放区间/config.json）与 `AudioEngine`（QAudioSink 播放）。后两者互不相识，PCM 由 UI 以 `shared_ptr` 传递（零拷贝），UI 不直接碰音频 API。`WaveformDialog` + `WaveformView` 只读 PCM 画包络、调 `setTrim` 写播放区间，试听走 `AudioEngine::play()`，不自行处理音频。
 
-## 构建 / 运行 / 打包
+## 构建 / 运行
 
-必须用 MSYS2 UCRT64 工具链（Git Bash 里加 PATH 前缀，不要用系统其他 cmake/gcc）：
+在 WSL Ubuntu 24.04 安装依赖：
 
 ```bash
-PATH="/d/Library/msys64/ucrt64/bin:$PATH" cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-PATH="/d/Library/msys64/ucrt64/bin:$PATH" cmake --build build
-PATH="/d/Library/msys64/ucrt64/bin:$PATH" ./build/soundbutton.exe   # 运行需同 PATH（加载 Qt DLL）
+sudo apt update
+sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-multimedia-dev ffmpeg
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/soundbutton
 ```
 
-依赖：`pacman -S mingw-w64-ucrt-x86_64-qt6-multimedia`（已装；FFmpeg 后端，负责解码）。
+最低 Qt 版本是 6.4。WSL 本地开发不要走 MSYS2 或复用原 Windows `build/`、`dist/`、`CMakeCache.txt`；开发运行直接执行 `build/soundbutton`。Windows 11 发行包由 GitHub Actions 的 UCRT64 环境构建，使用 `tools/package-windows-msys2.sh` 调 windeployqt 并递归补齐 DLL；Ubuntu 24.04 发行包由 CPack 生成 DEB。
 
-打包 dist（更新代码后需重做）：copy exe → `windeployqt --release --no-compiler-runtime dist/soundbutton.exe` → 递归补齐非 Qt DLL（objdump -p 扫 imports，从 ucrt64/bin 拷 avcodec/avformat/libstdc++/libgcc 等约 100 个）。
+WSL2/WSLg 需要有效的 `DISPLAY`/`WAYLAND_DISPLAY` 与 `PULSE_SERVER`。默认窗口平台异常时可对比 `QT_QPA_PLATFORM=xcb ./build/soundbutton`；托盘、任意移动顶层窗口与置顶行为受 WSLg/合成器影响，不能假定与 Windows 完全一致。
+
+若工作树从 Windows 原目录复制且所有文件都显示换行差异，检查 `git config core.autocrlf`；当前副本设为 `true`，与原仓库一致。`.gitattributes` 强制 Shell/YAML/desktop 文件使用 LF，避免 Windows runner 上 MSYS2 Bash 读到 CRLF。编辑工具在 WSL 写出 LF 是正常现象，提交前看 `git diff` 的实际内容，避免制造整文件换行改动。
 
 ## 架构不变量（改代码前必读）
 
-- **低延迟是核心需求**：点击路径上只能做"换数据 + 起播"。音效在添加/启动时由 `QAudioDecoder` 后台整体解码成内存 PCM（`SoundEntry::pcm`，`shared_ptr` 与播放端共享，点击路径零拷贝）。**不得修改音频数据本身**：解码结果原样保留，不做增益/改写，音效自带的首尾静音也照原样播出。唯一的例外是用户显式设置的**播放区间**：`SoundLibrary::setTrim()` 既不改 `pcm` 也不碰文件，只在选区确定时切一份子区间副本（`SoundEntry::trimmed`，由条目与热流共同持有），播放时换的是这份副本的指针——点击路径依旧零拷贝、零解码。禁止在点击路径上引入解码/媒体管线（如 QMediaPlayer）。播放触发在鼠标**按下**而非松开。
-- **播放路径（实测数据支撑，别改回老写法）**：
-  - `AudioEngine` 按**采样格式**各保留一条已初始化的"热" QAudioSink（上限 8 条，LRU 淘汰）。`prepare()` 预热：启动后 300ms 由 `SoundButtonWidget` 触发，把设备枚举 + 建流 + 流初始化（本机 1~3s）从点击路径挪到启动阶段。
-  - 播放中再次点击：`suspend()`（会丢弃已排队音频）→ 换 PCM → `resume()`，实测 0.6~1.5ms。
-  - **禁止用 `stop()` + `start()` 做重播**：`stop()` 会销毁 WASAPI 流，下次 `start()` 要重建，实测板载 89ms / 蓝牙 50ms / HDMI 13ms。拖动取消误播也用 `stop()`（实现里已是 suspend）。
-  - 空闲态（播完）再点击走 `start()`，实测 0.1ms —— 所以要让流停留在 Idle，而不是 Stopped。
-  - 输出设备变化（`QMediaDevices::audioOutputsChanged`）时 `invalidateSinks()` 丢弃重建。
-  - PCM 缓冲区（`QByteArray`）必须与 QBuffer 同生命周期；现由 `Stream::pcm` + 条目共同持有。
-- **播放区间（波形窗口的裁剪）**：
-  - 归一化全在 `SoundLibrary::setTrim()` 里：按帧对齐、钳到 `[0, 整段时长]`、两端不短于 `kMinTrimMs`（10ms）、拖满整段 = 取消裁剪（删掉 config 的 `trims` 键）。值没变就不写盘，改完立即 `saveConfig()` 并发 `trimChanged`。
-  - 毫秒 → 帧 → 毫秒的往返**必须四舍五入**（`msAtFrame`）。截断会让界面上显示的终点和实际播的差 1ms，方向键微调时界面又拿归一后的值当新起点，按住就会一路漂移（实测 30 次漂 4ms）。
-  - 子区间副本只在选区确定时生成一次；解码完成时（`finish()`）也要 `rebuildTrim()`——`addFiles` 是异步解码，配置里的区间先于 PCM 到达。退化的区间（超范围、换过文件）一律归一成"未裁剪"，不能界面显示"已裁剪"而实际播整段。
-  - 波形控件按**像素列**缓存包络（`m_peaksCols`，宽度变化才重算，每列最多扫 64 个采样），别改成全量遍历——几分钟的音效会卡住绘制。`setSelection()` 只重绘、不发 `selectionCommitted`，否则和 `trimChanged → syncToCurrent()` 打回环。
-- 配置便携式：`config.json` 写在 `QCoreApplication::applicationDirPath()` 下；首次运行自动导入 exe 旁 `sounds/`。音效列表/当前项（`lastPlayed` 存路径、空串 = 菜单里的「无」；启动时恢复）/音量/窗口位置/置顶/播放区间（`trims`：绝对路径 → `[起点ms, 终点ms]`，只写裁剪过的项，恢复整段即删键）都存这里。`sounds` 数组结构不变，老配置读新文件只是看不到裁剪。
-- **交互契约（`SoundButtonWidget`，改界面时保持）**：
-  - 界面只有两样东西：中间的 emoji 按钮 + 右上角的图钉。窗口里不放任何文字——音效名走 tooltip 和切换时的 `flashName()` 气泡，状态用浓淡表达（解码中 55% 透明度，解码失败 40% + 右下角红点）。
-  - 左键**按下**即播，不等松开；移动超过 8px 判定为拖动并停掉误播（见 `SoundButtonWidget::mouseMoveEvent`）。菜单列表顶部的「无」= 不发声（`m_current == -1`），按下动画照常。
-  - 按下动画只在**按下**时播一次（`animatePress()`）：按住不续播，松开/拖动走 `resetPress()` 瞬时复位，没有回弹动画。
-  - 图钉（`pinRect()` 命中区）只切换置顶，不播音效、不触发按下动画；它是置顶的主入口，右键菜单里那项与之共用 `m_lib->alwaysOnTop()`，两边必须同步。
-  - 窗口尺寸 = `kButtonSize + 2*kWindowPad`，图钉徽标压在按钮右上角；改大小只需改这两个常量（帧缓存按设备像素比自动重建）。
-  - 右键菜单「编辑波形…」打开波形窗口（`WaveformDialog`，单例、parent = 悬浮窗口，关掉它不会退出程序）。菜单项在「当前项不存在 / 解码中 / 解码失败」时禁用；tooltip 在已裁剪时附注「已裁剪 0.35–2.10s」。
-  - 上面那条"窗口里不放文字"只管**悬浮按钮窗口**：波形窗口是普通带标题栏的窗口，可以有按钮、数值和提示文字。它是悬浮窗口的子窗口（owner），会**继承置顶**且永远压在自己的父窗口之上——打开时多半正盖在按钮上，此时按钮点不到（右键菜单也弹不出来），要操作按钮得先把波形窗口拖开。
-  - 窗口标题由 Qt 自动补上应用名（`main.cpp` 里 `applicationDisplayName = 音效按钮`）：标题栏显示「波形编辑 — 音效名 - 音效按钮」是正常现象，不是重复设置。主窗口标题恰好等于应用名，所以看不出这条规则。
+- **低延迟是核心需求**：点击路径上只能做“换数据 + 起播”。音效在添加/启动时由 `QAudioDecoder` 后台整体解码成内存 PCM（`SoundEntry::pcm`，`shared_ptr` 与播放端共享）。**不得修改音频数据本身**：不解码时增益、不改写采样，首尾静音原样播出。唯一例外是用户设置的播放区间：`SoundLibrary::setTrim()` 不改 `pcm` 和文件，只在选区确定时切一份 `SoundEntry::trimmed` 子区间副本；播放时换指针。禁止在点击路径引入 QMediaPlayer 或解码/媒体管线。播放触发在鼠标**按下**。
+- **播放路径**：
+  - `AudioEngine` 按采样格式各保留一条已初始化热 QAudioSink（最多 8 条，LRU）。启动 300ms 后由 `SoundButtonWidget` 调 `prepare()`，把设备枚举、建流和初始化挪出点击路径。
+  - 当前重播路径是 `suspend()` → 换 PCM/QBuffer → `resume()`；空闲态用 `start()`。不要未经实测改回 `stop() + start()`：Windows/WASAPI 历史实测 stop/start 为 13~125ms，suspend/resume 为 0.6~1.5ms。
+  - **Linux/PulseAudio 语义必须单独验证**：Qt 不保证所有后端的 `suspend()` 都丢弃已排队数据。重点测试快速重播、“无”、拖动取消后是否有旧音尾巴；若有问题，以目标后端实测选择 `reset()` 等适配，并更新本段与 `ARCHITECTURE.md`，不能照搬 Windows 数字。
+  - 空闲流应停留 Idle 而非 Stopped。输出设备变化（`QMediaDevices::audioOutputsChanged`）时 `invalidateSinks()` 丢弃重建。
+  - PCM `QByteArray` 必须与 QBuffer 同生命周期；现由 `Stream::pcm` + 条目共同持有。
+- **播放区间**：
+  - 归一化全在 `SoundLibrary::setTrim()`：帧对齐、钳到 `[0, 整段时长]`、两端至少 `kMinTrimMs`（10ms）、拖满整段 = 删除 `trims` 键；值没变不写盘，改完立即 `saveConfig()` 并发 `trimChanged`。
+  - 毫秒 → 帧 → 毫秒往返必须四舍五入（`msAtFrame`）。截断会让显示终点与实际播放差 1ms，方向键按住会持续漂移（Windows 历史实测 30 次漂 4ms）。
+  - 子区间副本只在选区确定时生成；`finish()` 也要 `rebuildTrim()`，因为异步配置可能先于 PCM 到达。退化区间（超范围/换文件）归一为未裁剪，不能界面显示已裁剪却播放整段。
+  - 波形按像素列缓存包络（`m_peaksCols`，宽度变化才重算，每列最多扫 64 个采样），不要改成全量遍历。`setSelection()` 只重绘、不发 `selectionCommitted`，避免与 `trimChanged → syncToCurrent()` 打回环。
+- **配置位置**：开发版和 Windows 便携版的 `config.json` 位于 `QCoreApplication::applicationDirPath()`，开发运行即 `build/config.json`。Linux 下程序目录存在旧配置或当前可写时继续便携模式；DEB 安装到 `/usr/bin` 后不可写，自动改用 `QStandardPaths::AppConfigLocation`（通常 `~/.config/sound-button/config.json`）。首次运行优先导入可执行文件旁 `sounds/`，没有该目录时回退到 CMake 写入的 `/usr/share/sound-button/sounds/`。列表、`lastPlayed`、音量、窗口位置、置顶、`trims`（绝对路径 → `[起点ms, 终点ms]`）都在这里。旧 Windows 配置的 `D:/...` 路径不可直接用；`sounds` 数组结构保持兼容。
+
+## 交互契约（`SoundButtonWidget`）
+
+- 悬浮窗口只有 emoji 按钮与右上角图钉，不放文字。音效名走 tooltip 和 `flashName()` 气泡；解码中 55% 透明度，失败 40% + 右下红点。
+- 左键按下即播；移动超过 8px 判拖动并停掉误播。菜单顶部「无」= `m_current == -1`，按下动画照常。
+- 按下动画只在按下时播一次（`animatePress()`）；按住不续播，松开/拖动 `resetPress()` 瞬时复位，无回弹。
+- 图钉（`pinRect()`）只切置顶，不播音效/动画；与右键菜单共用 `m_lib->alwaysOnTop()`，两态必须同步。切窗口 flags 后必须重新 `show()`。
+- 窗口尺寸 = `kButtonSize + 2*kWindowPad`；改大小只动这两个常量，帧缓存按 DPR 重建。
+- 右键「编辑波形…」打开单例 `WaveformDialog`（owner 为悬浮窗，关闭不退出程序）。当前项不存在/解码中/失败时禁用；已裁剪 tooltip 附注区间。
+- 波形窗口是普通带标题栏窗口，可有文字、按钮和数值。主窗口标题为应用名「音效按钮」；波形标题由 Qt 自动显示「波形编辑 — 音效名 - 音效按钮」属正常。
+- Linux 下系统托盘可能不可用；核心退出路径必须保留在主窗口右键菜单，不能让托盘成为唯一出口。
 
 ## 界面素材
 
-- 按钮动画取自 QQ emoji「续标识」（`D:\Projects\icon-source\QQ emojis\续标识\`）的 Lottie 文件，**离线烘焙**成 `assets/button_0..9.png`（10 帧 256×256，0=松开 9=完全按下）。
-  重新烘焙：`pwsh -File tools/bake-button-frames.ps1`（首次联网下载 lottie-web 到 `build/lottie/`，再用 Chrome/Edge 无头模式逐帧截图 → 裁并集包围盒 → 缩放到 256）。
-  为什么不在运行时渲染 Lottie：那份动画是 16 个矢量图层 + 遮罩 + 渐变 + 轨道遮罩，Qt 没有现成渲染器；烘焙成位图后，程序里只是 10 张图按帧贴出来。
-  烘焙页里的坑：`DOMLoaded` 回调中的 `this` 不是动画实例，必须用 `anim` 变量引用，否则 `goToAndStop` 静默失效（表现为所有帧长得一样）。帧号通过 `?frame=N` 传入。
-- 图钉用 Ant Design 官方图标库的 `pushpin` / `pushpin-fill`（`D:\Projects\icon-source\Ant Design 官方图标库\`），复制为 `assets/pin.png` / `assets/pin_fill.png`，运行时 `tinted()` 染成灰色/主题蓝。
-- 换素材后顺手重跑：`tools/gen-preview.ps1`（`preview.png`）与 `tools/gen-architecture-diagram.ps1`（`docs/architecture.png`）。
+- 按钮动画源自 QQ emoji「续标识」的 Lottie，已离线烘焙为 `assets/button_0..9.png`（10 帧 256×256，0=松开、9=完全按下）。Qt 没有适合这份 16 图层/遮罩/渐变动画的现成运行时渲染器，所以只贴位图，不要在运行路径引入 Lottie。
+- 原素材位于 Windows `D:\Projects\icon-source\QQ emojis\续标识\`。重新烘焙需在 Windows 运行 `pwsh -File tools/bake-button-frames.ps1`（首次下载 lottie-web 到 `build/lottie/`，Chrome/Edge 无头逐帧截图）。烘焙页 `DOMLoaded` 回调中必须用 `anim` 引用实例，不能用 `this`；帧号经 `?frame=N` 传入。
+- 图钉为 Ant Design `pushpin` / `pushpin-fill`，即 `assets/pin.png` / `pin_fill.png`，运行时 `tinted()` 染灰/主题蓝。
+- 换素材后在 Windows 重跑 `tools/gen-preview.ps1` 与 `tools/gen-architecture-diagram.ps1`；这些脚本尚未迁到 WSL。
 
 ## 文档与注释
 
-- 头文件是接口文档：类/函数用 `///` 文档注释一句话讲清用途与关键约束（非显然的参数补 `\param`），成员变量用 `///<` 行尾注释；改接口先改注释。
-- 实现注释一律中文，讲**为什么**（实测数字、踩过的坑、不能改回老写法的原因），不复述代码字面在做什么；改动逻辑时顺手更新同处注释。
-- 动到分层、依赖方向或延迟路径时，同步更新 `ARCHITECTURE.md`，并重跑 `pwsh -File tools/gen-architecture-diagram.ps1` 刷新 `docs/architecture.png`。
-- 面向使用者的功能变化写进 `README.md`；本文件只记录"改代码需要知道的事"，不重复 README 的用法说明。
+- 头文件是接口文档：类/函数用 `///` 一句话写用途与关键约束，非显然参数补 `\param`，成员用 `///<`；改接口先改注释。
+- 实现注释一律中文，讲为什么（实测数字、坑、不能回退的原因），不复述代码字面；改逻辑时同步同处注释。
+- 动分层、依赖方向或延迟路径时更新 `ARCHITECTURE.md`，有条件时重跑架构图脚本。面向使用者的变化写 `README.md`；本文件只记录改代码需要知道的事。
 
-## 延迟怎么验证
+## CI/CD 与发行
 
-从终端启动：`set SOUNDBUTTON_LATENCY_LOG=1 && build\soundbutton.exe 2> lat.log`，每次点击打印「按下 → 推流 x ms」与路径（`start` / `suspend→resume`），以及 `音频=xxx ms`——那是这次实际推流的长度，裁剪过就是选区长度，拿它可以直接验证「只播选区」。
+`.github/workflows/build.yml` 在 push、PR 和手动触发时分别构建 Windows 11 x64 便携 ZIP 与 Ubuntu 24.04 x86_64 DEB。Windows 任务在精简 PATH 下启动打包目录，确保不是意外加载开发机 UCRT64 DLL；Ubuntu 任务会实际安装 DEB、导入全部音效并检查用户配置目录。
 
-合成点击（PowerShell + `EnumWindows` 找可见窗口，再 `PostMessage`）：左键 `WM_LBUTTONDOWN(0x0201)/WM_LBUTTONUP(0x0202)`，右键 `WM_RBUTTONDOWN/UP(0x0204/0x0205)`。三个坑：
+推送 `v*` 标签时，两个构建都成功后自动创建/更新同名 GitHub Release，上传固定文件名 `sound-button-windows-x64.zip` 与 `sound-button-ubuntu-24.04-amd64.deb`。发版流程：更新 `project(VERSION ...)` 与文档 → 提交并推送 main → 推送 `vX.Y.Z` 标签。普通分支构建不会创建 Release。
 
-1. lParam 是**物理像素**的客户区坐标——本机 125% 缩放，逻辑坐标要 ×1.25，否则点不到图钉这种小目标；
-2. 合成的 `WM_MOUSEMOVE(0x0200)` **不能用来测拖动**：Qt 算鼠标坐标时会掺进真实光标的位置，位移可能放大或方向都不对（看着像程序 bug，其实是测试假象）。拖动验证请注入真实光标（`SetCursorPos` + `mouse_event(LEFTDOWN / 分步 MOVE / LEFTUP)`），实测窗口 1:1 跟随、config 同步；
-3. 打点日志本身要写 stderr 且别把 `fprintf` 放在点击→推流之间，否则测出来的是日志 I/O 的耗时。
+本地生成 Ubuntu 包：
 
-波形窗口的拖动同样用真实光标，但它有两点不一样：① 它与悬浮按钮同为**置顶窗**且压在其上方，`WindowFromPoint` 量到的就是波形窗口——开着它的时候点按钮/右键菜单都会打在波形窗口上（实测），要么先把波形窗口拖开，要么直接把合成事件发给波形窗口的 hwnd；② 手柄命中半径只有 ±6px，起点/终点的 x 从 `PrintWindow` 截图里量（选区蓝线所在列），别按逻辑坐标猜；窗口比视口宽，最右侧那条"边框"其实已经在视口外。
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build --parallel
+cpack --config build/CPackConfig.cmake -G DEB -B build/package
+```
 
-## Qt 6.10 API 坑（已踩过）
+Windows 包必须在 MSYS2 UCRT64 中构建，然后执行 `bash tools/package-windows-msys2.sh`；不要只在开发机 PATH 下验证 dist，CI 的精简 PATH 冒烟才是缺 DLL 的判据。
 
-- `QAudioDecoder`：信号名是 `error(QAudioDecoder::Error)`，且与取值函数 `error()` 同名，connect 需 `static_cast<void (QAudioDecoder::*)(QAudioDecoder::Error)>`；没有 `errorOccurred`。
-- `QAudioBuffer`：非模板 `constData()`/`data()` 是 **private**，取原始字节用模板 `constData<char>()`。
-- `AudioEngine.h`/头文件中的 `std::unique_ptr<QAudioSink/QBuffer>` 成员：头文件直接 include 对应头（moc 会实例化完整类型）。
-- `QAudioSink::stop()` ↔ `start()` 不是"暂停/继续"，而是销毁/重建流（13~125ms）；暂停用 `suspend()`/`resume()`。`suspend()` 会丢弃已排队的音频，所以重播时先 suspend 再换数据不会听到上一段的尾巴。
-- `QMediaDevices::audioOutputs()` / `defaultAudioOutput()` 首次调用要枚举设备（本机 1~3s，走 Media Foundation，会卡住主线程），别放在点击路径或首帧之前。
-- GUI 子系统（`WIN32` 可执行）里 Qt 把 `qInfo/qWarning` 送去调试器，即使 stderr 被重定向也收不到；要可靠落盘就自己 `fprintf(stderr, ...)`（见 `LatencyLog.h`），且日志本身要 `fflush`。
-- 每个进程收到的**第一条鼠标消息**在系统侧有约 10ms 的额外投递延迟（之后同进程内的点击都是 0.3~1ms），应用内无法消除。
-- `QAudioDecoder` 输出浮点 PCM（`QAudioFormat::Float`），解码一条 5 秒 48kHz 立体声要 1 秒多，所以必须后台预解码。
+## 验证与排障
 
-## Windows / 平台注意
+```bash
+SOUNDBUTTON_LATENCY_LOG=1 ./build/soundbutton 2> lat.log
+pactl info
+pactl list short sinks
+QT_DEBUG_PLUGINS=1 ./build/soundbutton
+ldd build/soundbutton
+```
 
-- CMake 用 `qt_add_executable(... WIN32 ...)`，无控制台；`qWarning()` 双击运行时不可见，调试时从带 stderr 重定向的终端启动。
-- 窗口 flags `FramelessWindowHint | Tool | WindowStaysOnTopHint` + `WA_TranslucentBackground`：不进任务栏，也不会出现在 UIA/list_apps 应用列表（桌面自动化验证用截屏，别用 get_app_state 按 pid 找它）。切换置顶 flag 后窗口会隐藏，必须再 `show()`。
-- Qt `move()` 用逻辑坐标，物理像素 = 逻辑 × DPI 缩放（本机 125%）；鼠标事件 `globalPosition()` 是逻辑坐标。
-- 中文文件名/路径经 `QUrl::fromLocalFile` 处理正常，config.json 为 UTF-8（控制台 cat 显示乱码是代码页问题，文件本身正确）。
+每次点击日志打印「按下 → 推流 x ms」、路径（`start` / `suspend→resume`）和「音频=xxx ms」。这只测应用内耗时，不等于 WSLg 到扬声器的端到端延迟；裁剪后音频长度可用来验证只播选区。
 
-## 测试小技巧
+至少验证：首次启动导入/后台解码、首次与后续点击、播放中快速重播、停声、裁剪/恢复整段、配置重启恢复、中文/空格路径、透明无边框窗口、拖动、图钉与右键同步、波形窗口、文件多选。进程存活和解码成功不代表真的出声，听感与旧音尾巴必须真人确认。
 
-用 MSYS2 ffmpeg 造测试音：`ffmpeg -f lavfi -i "sine=frequency=880:duration=1" -codec:a libmp3lame -q:a 4 build/sounds/x.mp3`。验证播放只能确认进程存活+解码日志，**声音听感需真人确认**。
+原 Windows 的 `set`、`EnumWindows/PostMessage/PrintWindow/SetCursorPos`、`.exe` 与 UCRT64 PATH 流程全部不可复用。WSLg 下优先人工操作或新增 Qt 测试；不要把 Windows 的截图坐标和首条鼠标消息 10ms 结论当作 Linux 事实。
 
-看界面长什么样别用 `CopyFromScreen` 截屏：窗口没置顶时会被别的窗口挡住，刚切过置顶 flag 还可能抓到旧帧（同一位置连开多个实例更是互相遮挡，config.json 位置一样，看起来就像"图钉状态没变"）。改用 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)` 直接抓窗口自己的渲染内容（PowerShell 里 `Graphics.FromImage` + `GetHdc` 即可），按下动画每一帧、图钉两态都能这样逐像素比对（图钉：蓝像素 ≥1 = 已置顶，灰 = 未置顶）。
+## Qt / 平台坑
 
-这条对右键菜单（弹出的是 `Qt*QWindowPopupSaveBits` 小窗）和波形窗口同样适用：`PrintWindow` 抓到的就是它们自己的渲染，量手柄/刻度位置也可以直接在这张图上数像素。合成鼠标前先 `SetProcessDpiAwarenessContext(-4)`，否则 `GetWindowRect` / `SetCursorPos` 拿到的是虚拟化坐标，125% 缩放下必点偏（实测：偏 5px 就够让手柄"拖不动"）。
-
-详细功能与用法见 `README.md`，架构与延迟原理见 `ARCHITECTURE.md`。
+- `QAudioDecoder` 信号是 `error(QAudioDecoder::Error)`，与取值函数 `error()` 同名，connect 需 `static_cast<void (QAudioDecoder::*)(QAudioDecoder::Error)>`；没有 `errorOccurred`。
+- `QAudioBuffer` 非模板 `constData()/data()` 是 private，取字节用模板 `constData<char>()`。
+- 头文件里 `std::unique_ptr<QAudioSink/QBuffer>` 成员要直接 include 对应头，moc 会实例化完整类型。
+- `QAudioSink::stop()` 不是暂停；暂停用 `suspend()/resume()`，但清队列语义依后端实测。PCM 缓冲与 QBuffer 必须同寿命。
+- `QMediaDevices::audioOutputs()/defaultAudioOutput()` 首次枚举可能昂贵，别放在点击路径或首帧前。
+- 默认解码格式不要写死为 Float，使用首个 `QAudioBuffer` 的实际格式；波形控件支持 Float/Int16/Int32/UInt8。
+- GUI 日志统一用 `LatencyLog.h` 的 `fprintf(stderr, ...)` + `fflush`，不要把日志 I/O 放在点击→推流之间。
+- Linux 文件扩展名大小写敏感；当前自动导入/文件对话框的小写过滤器可能漏 `.MP3` 等大写后缀，增强时不要影响解码路径。
+- 中文文件名/路径经 `QUrl::fromLocalFile` 处理；`config.json` 为 UTF-8。

@@ -13,8 +13,8 @@
 /// 低延迟播放引擎（播放层：只认识 PCM 与采样格式，不认识音效列表）。
 /// 播放是"点击即出声"，所以点击路径上不能有任何建流/重置开销：
 ///  - 每种采样格式保留一条已初始化的"热"QAudioSink（prepare() 预热，成本移出点击路径）
-///  - 播放中再次点击：suspend()（丢弃已排队音频）→ 换 PCM → resume()，实测约 1ms；
-///    而 stop() + start() 会重建 WASAPI 流，实测各设备 13~125ms
+///  - 播放中再次点击：suspend() → 换 PCM → resume()；Windows 实测约 1ms，Linux 清队列语义需实测；
+///    而 stop() + start() 会重建底层音频流；Windows/WASAPI 实测各设备 13~125ms
 ///  - PCM 用 shared_ptr 共享，点击路径不做内存拷贝
 class AudioEngine : public QObject {
     Q_OBJECT
@@ -43,7 +43,7 @@ public:
 
 private:
     /// 一条已初始化的播放流 = 一个格式 + 一个输出设备 + 一个复用中的 QAudioSink。
-    /// 流的生命周期与 WASAPI 流绑定：不销毁就一直保持初始化状态（这是低延迟的来源）。
+    /// 流的生命周期与系统音频流绑定：不销毁就一直保持初始化状态（这是低延迟的来源）。
     struct Stream {
         QAudioFormat format;              ///< 流的采样格式（热流按它区分）
         QByteArray deviceId;              ///< 建流时用的输出设备；设备变了这条流就作废
@@ -59,7 +59,7 @@ private:
     /// 返回的指针归 m_streams 所有，调用方不得保存超过一次播放的时间。
     Stream *streamFor(const QAudioFormat &format);
 
-    /// 用几毫秒静音把流"跑"起来，把 WASAPI 初始化成本提前吃掉（见 kSilenceMs）
+    /// 用几毫秒静音把流"跑"起来，把系统音频后端的初始化成本提前吃掉（见 kSilenceMs）
     void warmUp(Stream &stream);
 
     /// 把当前音量套到某条流上（值没变就不惊动后端）

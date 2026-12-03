@@ -9,7 +9,7 @@
 
 namespace {
 constexpr int kMaxStreams = 8;   // 最多保留几条热流（按采样格式区分，超出则淘汰最久未用的）
-constexpr int kSilenceMs = 5;    // 预热时先喂一段静音，把 WASAPI 流初始化成本提前吃掉
+constexpr int kSilenceMs = 5;    // 预热时先喂一段静音，把系统音频流的初始化成本提前吃掉
 
 // 把 QAudio::State 翻成中文，只用于诊断日志
 const char *stateName(QAudio::State state) {
@@ -73,7 +73,7 @@ AudioEngine::Stream *AudioEngine::streamFor(const QAudioFormat &format) {
     return m_streams.back().get();
 }
 
-// 预热：用几毫秒静音起播一次。WASAPI 流的初始化（各设备实测 13~125ms）只在这里付一次，
+// 预热：用几毫秒静音起播一次。流初始化只在这里付一次（Windows/WASAPI 各设备实测 13~125ms），
 // 之后空闲态起播 ≈0.1ms、播放中重播 ≈1ms，点击路径上不再有建流开销。
 void AudioEngine::warmUp(Stream &stream) {
     stream.warmed = true;
@@ -121,8 +121,8 @@ void AudioEngine::play(const std::shared_ptr<QByteArray> &pcm, const QAudioForma
     stream->buffer->open(QIODevice::ReadOnly);
     stream->buffer->seek(0);
 
-    // 第三步：起播。suspend() 会丢弃已排队的旧数据，resume 后后端从新 buffer 的
-    // 当前位置继续取——所以听到的一定是新音效的开头，不会带上一段的尾巴
+    // 第三步：起播。Windows/WASAPI 实测 suspend() 会丢弃已排队的旧数据；Linux 后端需另测残留
+    // 这里仍保住热流；若目标后端留下旧音尾巴，再据实调整重播策略，不能直接换回昂贵的 stop/start
     if (wasRunning) sink->suspend();
     setStreamVolume(*stream);
     if (wasRunning) sink->resume(); else sink->start(stream->buffer.get());
@@ -157,7 +157,7 @@ void AudioEngine::stop() {
             stream->sink->suspend();
 }
 
-// 丢弃全部热流：析构 QAudioSink 即关闭底层 WASAPI 流，下次使用时重建
+// 丢弃全部热流：析构 QAudioSink 即关闭底层系统音频流，下次使用时重建
 void AudioEngine::invalidateSinks() { m_streams.clear(); }
 
 void AudioEngine::setStreamVolume(Stream &stream) {

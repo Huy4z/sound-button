@@ -67,7 +67,7 @@ function Draw-Label([string]$text, [double]$cx, [double]$cy, $color) {
 
 # ---------- 标题 ----------
 $g.DrawString("sound-button 项目架构", $fTitle, (New-Object System.Drawing.SolidBrush($cText)), 40, 26)
-$g.DrawString("Windows 桌面悬浮音效按钮 · C++17 / Qt 6 · 点击即播（按下 → 推流 0.1~0.9ms）", $fSmall,
+$g.DrawString("WSL2 / WSLg 悬浮音效按钮 · C++17 / Qt 6 · 点击即播（内存 PCM 零拷贝）", $fSmall,
               (New-Object System.Drawing.SolidBrush($cGray)), 42, 72)
 
 # ---------- 用户操作 ----------
@@ -101,14 +101,14 @@ Draw-Box 790 468 590 250 ([System.Drawing.Color]::FromArgb(254, 247, 224)) $cAmb
 )
 
 # ---------- 素材 ----------
-Draw-Box 1080 736 300 96 ([System.Drawing.Color]::FromArgb(240, 240, 245)) ([System.Drawing.Color]::FromArgb(120, 120, 140)) "assets/（编进 exe）" @(
+Draw-Box 1080 736 300 96 ([System.Drawing.Color]::FromArgb(240, 240, 245)) ([System.Drawing.Color]::FromArgb(120, 120, 140)) "assets/（资源编译内置）" @(
     "button_0..9.png：按下动画帧",
     "pin / pin_fill.png：图钉"
 )
 
 # ---------- 平台层 / 诊断 ----------
-Draw-Box 430 790 660 96 ([System.Drawing.Color]::FromArgb(241, 243, 244)) $cGray "Qt Multimedia → WASAPI → 输出设备" @(
-    "蓝牙耳机 / 板载声卡 / HDMI（设备自身缓冲 十几~上百 ms）"
+Draw-Box 430 790 660 96 ([System.Drawing.Color]::FromArgb(241, 243, 244)) $cGray "Qt Multimedia → PulseAudio / WSLg → 输出设备" @(
+    "WSLg 虚拟声卡 → Windows 默认输出设备（实际听感需人工验证）"
 )
 Draw-Box 430 914 660 74 ([System.Drawing.Color]::FromArgb(252, 232, 230)) $cRed "LatencyLog.h（诊断打点）" @(
     "SOUNDBUTTON_LATENCY_LOG=1：每次点击打印「按下 → 推流」"

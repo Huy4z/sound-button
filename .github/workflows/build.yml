@@ -1,15 +1,19 @@
-name: 构建
+name: 构建与发布
 
-# 推送到任意分支、以及所有 PR 都编译一次，确认代码能构建通过
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  windows-x64:
+    name: Windows 11 x64 便携包
     runs-on: windows-latest
-    permissions:
-      contents: read
     steps:
       - name: 检出源码
         uses: actions/checkout@v7
@@ -17,15 +21,13 @@ jobs:
       - name: 准备 MSYS2（UCRT64）
         uses: msys2/setup-msys2@v2
         env:
-          # 个别镜像在 CI 网络下会慢到 pacman 报 "Operation too slow" 整单失败，
-          # 固定走官方主镜像（setup-msys2 自己的开关，去掉也能跑，只是回到镜像列表）
           __SETUP_MSYS2_USE_MAIN_MIRROR_ONLY: true
         with:
           msystem: UCRT64
           update: true
+          path-type: minimal
 
-      # 升级交给上面的 action（它负责处理 msys2-runtime 自升级会杀掉当前进程的坑）；
-      # 装包放这里是为了能关掉低速超时并重试，镜像抖动不再直接判构建失败
+      # setup-msys2 负责处理 runtime 自升级；装包单独重试，避免镜像低速误报构建失败。
       - name: 安装 UCRT64 工具链与 Qt 6
         shell: msys2 {0}
         run: |
@@ -46,8 +48,187 @@ jobs:
           echo "三次装包均失败" >&2
           exit 1
 
-      - name: 构建
+      - name: 构建 Windows 版
         shell: msys2 {0}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build
+          cmake --build build --parallel
+          git diff --check
+
+      - name: 补齐 Qt、FFmpeg 与递归 DLL 依赖
+        shell: msys2 {0}
+        run: bash tools/package-windows-msys2.sh
+
+      - name: 在精简 PATH 下冒烟测试便携目录
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = (Resolve-Path 'dist').Path
+          # 使用真实 qwindows 插件；windeployqt 默认不复制 qoffscreen，不能把后者当测试前提。
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:SOUNDBUTTON_LATENCY_LOG = '1'
+          $stdout = Join-Path $dist 'smoke-stdout.log'
+          $stderr = Join-Path $dist 'smoke-stderr.log'
+          $process = Start-Process -FilePath (Join-Path $dist 'soundbutton.exe') `
+            -WorkingDirectory $dist -RedirectStandardOutput $stdout `
+            -RedirectStandardError $stderr -PassThru
+          Start-Sleep -Seconds 20
+          if ($process.HasExited) {
+            Get-Content $stdout, $stderr -ErrorAction SilentlyContinue
+            throw "Windows 程序提前退出，退出码：$($process.ExitCode)"
+          }
+          Stop-Process -Id $process.Id -Force
+          $config = Join-Path $dist 'config.json'
+          if (-not (Test-Path $config)) {
+            throw '首次启动未生成 config.json'
+          }
+          $expected = (Get-ChildItem 'sounds' -File).Count
+          $imported = ((Get-Content $config -Raw | ConvertFrom-Json).sounds).Count
+          if ($imported -ne $expected) {
+            throw "首次导入音效数 $imported，预期 $expected"
+          }
+          if (Select-String -Path $stderr -Pattern '解码失败' -Quiet) {
+            Get-Content $stderr
+            throw 'Windows 便携包出现音效解码失败'
+          }
+          # CI 的机器路径和测试日志不能进入发行 ZIP，否则用户首次导入会被旧配置跳过。
+          Remove-Item -LiteralPath $config, $stdout, $stderr -Force
+          Write-Output 'Windows 便携包启动、DLL 加载和首次导入检查通过。'
+
+      - name: 压缩 Windows 便携包
+        shell: pwsh
+        run: |
+          Compress-Archive -Path 'dist\*' -DestinationPath 'sound-button-windows-x64.zip' -Force
+          Get-FileHash 'sound-button-windows-x64.zip' -Algorithm SHA256
+
+      - name: 上传 Windows 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: sound-button-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  ubuntu-24-04:
+    name: Ubuntu 24.04 DEB
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v7
+
+      - name: 安装构建与打包依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ cmake ninja-build dpkg-dev desktop-file-utils \
+            qt6-base-dev qt6-multimedia-dev ffmpeg
+
+      - name: 构建 Ubuntu 版
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build --parallel
+          git diff --check
+
+      - name: 生成并检查 DEB 包
+        run: |
+          mkdir -p package release
+          cpack --config build/CPackConfig.cmake -G DEB -B package
+          cp package/*.deb release/sound-button-ubuntu-24.04-amd64.deb
+          dpkg-deb --info release/sound-button-ubuntu-24.04-amd64.deb
+          dpkg-deb --contents release/sound-button-ubuntu-24.04-amd64.deb | grep '/usr/share/sound-button/sounds/'
+          desktop-file-validate packaging/sound-button.desktop
+
+      - name: 实际安装 DEB 并冒烟测试
+        run: |
+          sudo apt-get install -y ./release/sound-button-ubuntu-24.04-amd64.deb
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/sound-button-config"
+          export QT_QPA_PLATFORM=offscreen
+          export SOUNDBUTTON_LATENCY_LOG=1
+          set +e
+          timeout 20s soundbutton >"$RUNNER_TEMP/ubuntu-smoke.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/ubuntu-smoke.log"
+          if [ "$status" -ne 124 ]; then
+            echo "Ubuntu 程序未保持运行，退出码：$status" >&2
+            exit 1
+          fi
+          if grep -q '解码失败' "$RUNNER_TEMP/ubuntu-smoke.log"; then
+            echo '安装版出现音效解码失败' >&2
+            exit 1
+          fi
+          test -f "$XDG_CONFIG_HOME/sound-button/config.json"
+          expected=$(find sounds -maxdepth 1 -type f | wc -l)
+          decoded=$(grep -c '解码完成' "$RUNNER_TEMP/ubuntu-smoke.log" || true)
+          if [ "$decoded" -ne "$expected" ]; then
+            echo "解码完成数 $decoded，预期 $expected" >&2
+            exit 1
+          fi
+          echo 'Ubuntu DEB 安装、全部音效解码、首次导入和用户配置目录检查通过。'
+
+      - name: 上传 Ubuntu 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-24-04-deb
+          path: release/sound-button-ubuntu-24.04-amd64.deb
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: 创建 GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-x64, ubuntu-24-04]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: 下载两个平台的产物
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          # 两个 artifact 在下载前已使用最终发行文件名，合并后才能交给 gh release。
+          merge-multiple: true
+
+      - name: 生成 Release 说明
+        shell: bash
+        run: |
+          cat > release/RELEASE_NOTES.md <<'EOF'
+          ## 下载与安装
+
+          ### Windows 11 x64
+          下载 `sound-button-windows-x64.zip`，完整解压后运行 `soundbutton.exe`。这是免安装便携版；请保留同目录的 DLL、`sounds/` 等文件。
+
+          ### Ubuntu 24.04 x86_64
+          下载 `sound-button-ubuntu-24.04-amd64.deb`，然后运行：
+
+          ```bash
+          sudo apt install ./sound-button-ubuntu-24.04-amd64.deb
+          soundbutton
+          ```
+
+          也可以从应用菜单启动「音效按钮」。配置写入 `~/.config/sound-button/config.json`。WSL2 用户可通过 WSLg 运行同一版本。
+
+          ## 使用
+          - 左键按下立即播放，拖动可移动悬浮窗口。
+          - 右键切换/添加音效、调整音量、编辑播放区间或退出。
+          - 首次启动自动导入自带音效；原音频文件不会被修改。
+          EOF
+          cat release/RELEASE_NOTES.md
+
+      - name: 创建或更新 Release 并上传安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
+              --title "音效按钮 $tag" --notes-file release/RELEASE_NOTES.md
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+              release/sound-button-windows-x64.zip \
+              release/sound-button-ubuntu-24.04-amd64.deb
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "音效按钮 $tag" --notes-file release/RELEASE_NOTES.md \
+              release/sound-button-windows-x64.zip \
+              release/sound-button-ubuntu-24.04-amd64.deb
+          fi

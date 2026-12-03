@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=音效按钮
+GenericName=桌面音效按钮
+Comment=点击悬浮按钮立即播放音效
+Exec=soundbutton
+Icon=sound-button
+Terminal=false
+Categories=AudioVideo;
+Keywords=sound;effect;audio;音效;
+StartupNotify=false

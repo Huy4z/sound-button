@@ -6,9 +6,9 @@
 #include <cstdio>
 
 // 点击→出声的延迟诊断（默认关闭，避免给点击路径加任何开销）：
-//   set SOUNDBUTTON_LATENCY_LOG=1 && soundbutton.exe 2> log.txt
-// 直接写 stderr 而不是 qInfo()：GUI 子系统的程序里 Qt 默认把日志送去调试器，
-// 只有这样才能稳定地重定向到文件/终端。
+//   SOUNDBUTTON_LATENCY_LOG=1 ./build/soundbutton 2> log.txt
+// 直接写 stderr 而不是 qInfo()：Windows GUI 子系统会把 Qt 日志送去调试器，
+// 统一写 stderr 则能在 Windows 与 Linux/WSL 都稳定重定向到文件/终端。
 // 用法约定：只允许在"动作做完之后"打点（例如推流结束后），
 // 别把 fprintf 插在鼠标按下与推流之间，否则测到的是日志 I/O 的耗时。
 /// 延迟打点总开关：环境变量 SOUNDBUTTON_LATENCY_LOG 非空即开启；只读一次，点击路径上零开销
