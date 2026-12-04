@@ -2,7 +2,7 @@
 
 > 面向要改代码的人：这里讲清楚分层、依赖方向，以及点击路径为什么只做"换数据 + 起播"。
 > 上手用法看 [README.md](README.md)，改代码前必读 [AGENTS.md](AGENTS.md)。
-> 当前目标平台是 WSL2 Ubuntu 24.04（Qt 6.4），显示与声音经 WSLg；原 Windows 实测数字只用于说明设计动机。
+> 当前目标平台是 WSL2 Ubuntu 24.04（Qt 6.4），显示与声音经 WSLg；QAudioDecoder 在该版本走 GStreamer，DEB 显式依赖 playbin/编解码器插件。原 Windows 实测数字只用于说明设计动机。
 
 ## 一、整体结构
 

@@ -81,7 +81,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "Huy4z")
     set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/Huy4z/sound-button")
     # Qt 的 GUI 平台插件和 Multimedia 解码后端是运行时加载的，不能全靠 shlibdeps 扫描。
-    set(CPACK_DEBIAN_PACKAGE_DEPENDS "qt6-qpa-plugins, libqt6multimedia6")
+    # Ubuntu 24.04 的 QAudioDecoder 走 GStreamer；显式带入 playbin、常见编解码器与 PulseAudio 插件。
+    set(CPACK_DEBIAN_PACKAGE_DEPENDS "qt6-qpa-plugins, libqt6multimedia6, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, gstreamer1.0-pulseaudio")
     set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
     set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
     include(CPack)

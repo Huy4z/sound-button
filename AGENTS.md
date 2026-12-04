@@ -15,7 +15,9 @@ WSL2/Linux 桌面悬浮音效按钮：点击即播音效。C++17 / Qt 6（Ubuntu
 
 ```bash
 sudo apt update
-sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-multimedia-dev ffmpeg
+sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-multimedia-dev ffmpeg \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pulseaudio
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/soundbutton

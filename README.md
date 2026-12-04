@@ -44,7 +44,7 @@ WSL2 用户同样可以使用这个 DEB，界面与声音由 WSLg 提供。若 L
   - 退出
 - **拖动**：按住按钮拖动可移动位置，自动保存；位移不超过 8px 仍算点击，不会打断音效。
 - **托盘图标**：单击显示/隐藏按钮，右键可退出；是否显示托盘由 WSLg/桌面环境支持情况决定。
-- **格式**：mp3 / wav / ogg / flac / m4a / aac / opus / wma 等，实际支持范围由 Qt Multimedia 的 FFmpeg 后端决定。
+- **格式**：mp3 / wav / ogg / flac / m4a / aac / opus / wma 等，实际支持范围由 Qt Multimedia 后端决定；Ubuntu 24.04 DEB 使用 GStreamer 插件，Windows 发行版使用 FFmpeg。
 - **记忆**：音效列表、当前音效（重启后自动恢复，选择「无」也会记住；配置里存为 `lastPlayed`）、音量、窗口位置、置顶状态、各音效的播放区间（`trims`，只记裁剪过的）都会保存。开发版与 Windows 便携版使用 exe 旁 `config.json`；Ubuntu DEB 安装版使用 `~/.config/sound-button/config.json`。
 
 ## 在 WSL Ubuntu 中构建
@@ -54,7 +54,9 @@ WSL2 用户同样可以使用这个 DEB，界面与声音由 WSLg 提供。若 L
 ```bash
 cd /home/huy/Projects/sound-button
 sudo apt update
-sudo apt install -y cmake g++ ninja-build qt6-base-dev qt6-multimedia-dev ffmpeg
+sudo apt install -y cmake g++ ninja-build qt6-base-dev qt6-multimedia-dev ffmpeg \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pulseaudio
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
