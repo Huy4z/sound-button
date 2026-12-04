@@ -101,7 +101,7 @@ jobs:
           Get-FileHash 'sound-button-windows-x64.zip' -Algorithm SHA256
 
       - name: 上传 Windows 构建产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-x64
           path: sound-button-windows-x64.zip
@@ -166,7 +166,7 @@ jobs:
           echo 'Ubuntu DEB 安装、全部音效解码、首次导入和用户配置目录检查通过。'
 
       - name: 上传 Ubuntu 构建产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ubuntu-24-04-deb
           path: release/sound-button-ubuntu-24.04-amd64.deb
@@ -182,7 +182,7 @@ jobs:
       contents: write
     steps:
       - name: 下载两个平台的产物
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release
           # 两个 artifact 在下载前已使用最终发行文件名，合并后才能交给 gh release。
